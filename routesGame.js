@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 
 function mountGameRoutes(app, ctx) {
-  const { db, runTx, hashPassword, verifyPassword, signToken, authMiddleware, sanitizeUser, getRapMap, mp, RARITIES, BASE_PET_CATALOGUE, EXCLUSIVE_EGG_PRICE, EXCLUSIVE_EGG_CATALOGUE, WORLDS, SAFE_CHAT_PRESETS } = ctx;
+  const { db, runTx, hashPassword, verifyPassword, signToken, authMiddleware, sanitizeUser, getRapMap, getActiveEvent, mp, RARITIES, BASE_PET_CATALOGUE, EXCLUSIVE_EGG_PRICE, EXCLUSIVE_EGG_CATALOGUE, WORLDS, SAFE_CHAT_PRESETS } = ctx;
 
   const getCfg = (k, def) => {
     const r = db.prepare('SELECT value_json FROM game_config WHERE key = ?').get(k);
@@ -13,7 +13,7 @@ function mountGameRoutes(app, ctx) {
 
   app.post('/api/auth/register', (req, res) => {
     const u = String(req.body?.username || '').trim(), p = String(req.body?.password || '');
-    if (!/^[a-zA-Z0-9_]{3,16}$/.test(u)) return res.status(400).json({ error: 'Username must be 3-16 letters/numbers/_.' });
+    if (!/^[a-zA-Z0-9_]{3,24}$/.test(u)) return res.status(400).json({ error: 'Username must be 3-24 letters/numbers/_.' });
     if (p.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
     if (db.prepare('SELECT id FROM users WHERE username = ?').get(u)) return res.status(409).json({ error: 'Username taken.' });
     const { hash, salt } = hashPassword(p), now = Date.now();
@@ -36,14 +36,14 @@ function mountGameRoutes(app, ctx) {
     const pets = db.prepare('SELECT * FROM user_pets WHERE owner_id = ? ORDER BY power DESC, id DESC').all(req.user.id)
       .map(p => ({ ...p, rap: rapMap[`${p.pet_id}:${p.variant}`]?.rap || 0 }));
     const collection = db.prepare('SELECT * FROM collection_index WHERE user_id = ?').all(req.user.id);
-    res.json({ user: sanitizeUser(req.user), pets, collection, rapMap });
+    res.json({ user: sanitizeUser(req.user), pets, collection, rapMap, activeEvent: getActiveEvent() });
   });
 
   app.get('/api/catalogue', (req, res) => {
     const petsCat = loadPets(), exCat = loadEx(), rapMap = getRapMap();
     const tot = petsCat.reduce((s, p) => s + p.weight, 0), exTot = exCat.reduce((s, p) => s + p.weight, 0);
     res.json({
-      rarities: RARITIES, worlds: WORLDS, safeChatPresets: SAFE_CHAT_PRESETS, exclusiveEggPrice: getExPrice(), rapMap,
+      rarities: RARITIES, worlds: WORLDS, safeChatPresets: SAFE_CHAT_PRESETS, exclusiveEggPrice: getExPrice(), rapMap, activeEvent: getActiveEvent(),
       pets: petsCat.map(p => ({ ...p, probability: p.weight / tot, oneIn: Math.round(tot / p.weight) })),
       exclusivePets: exCat.map(p => ({ ...p, probability: p.weight / exTot, oneIn: Math.round(exTot / p.weight) }))
     });
@@ -54,8 +54,9 @@ function mountGameRoutes(app, ctx) {
     topRubies: db.prepare('SELECT username, rubies FROM users WHERE is_banned = 0 ORDER BY rubies DESC LIMIT 15').all()
   }));
 
-  const rollCat = (cat, luck = 1) => {
-    const adj = cat.map(p => ({ pet: p, w: Math.max(1, Math.round(p.weight * ((RARITIES[p.rarity]?.rank || 1) >= 3 ? 1 + (luck - 1) * 0.12 : 1))) }));
+  const rollCat = (cat, luck = 1, eventLuck = 1) => {
+    const totalLuck = (1 + (luck - 1) * 0.15) * Math.max(1, eventLuck);
+    const adj = cat.map(p => ({ pet: p, w: Math.max(1, Math.round(p.weight * ((RARITIES[p.rarity]?.rank || 1) >= 3 ? totalLuck : 1))) }));
     const tot = adj.reduce((s, x) => s + x.w, 0), draw = crypto.randomInt(0, tot);
     let acc = 0, chosen = adj[0].pet;
     for (const item of adj) { acc += item.w; if (draw < acc) { chosen = item.pet; break; } }
@@ -81,13 +82,13 @@ function mountGameRoutes(app, ctx) {
   app.post('/api/roll', authMiddleware, (req, res) => {
     const count = (Number(req.body?.count) === 3 && req.user.multi_roll_unlocked) ? 3 : 1;
     if (db.prepare('SELECT COUNT(*) AS c FROM user_pets WHERE owner_id = ?').get(req.user.id).c + count > req.user.inventory_capacity) return res.status(400).json({ error: 'Inventory full!' });
-    const cat = loadPets();
+    const cat = loadPets(), ev = getActiveEvent();
     const out = runTx(() => {
       const results = []; let coins = 0, bestRank = req.user.best_rarity_rank, bestPet = req.user.best_pet_id;
       for (let i = 0; i < count; i++) {
-        const o = rollCat(cat, req.user.luck_level);
+        const o = rollCat(cat, req.user.luck_level, ev.luckMult);
         const id = grantPet(req.user.id, o.pet, o.variant, o.power, 'roll', o.oddsDenominator);
-        const rank = RARITIES[o.pet.rarity].rank; coins += rank * 4;
+        const rank = RARITIES[o.pet.rarity].rank; coins += Math.round(rank * 4 * ev.coinsMult);
         if (rank > bestRank) { bestRank = rank; bestPet = o.pet.id; }
         results.push({ instanceId: id, ...o });
       }
@@ -110,10 +111,10 @@ function mountGameRoutes(app, ctx) {
         if (u.grind_tokens < price) throw new Error('Insufficient Grind Tokens');
         db.prepare('UPDATE users SET grind_tokens = grind_tokens - ? WHERE id = ?').run(price, req.user.id);
         db.prepare("INSERT INTO token_ledger (user_id, amount, reason, created_at) VALUES (?, ?, 'Opened Exclusive Egg', ?)").run(req.user.id, -price, Date.now());
-        const o = rollCat(loadEx(), 1);
+        const o = rollCat(loadEx(), 1, getActiveEvent().luckMult);
         return { instanceId: grantPet(req.user.id, o.pet, o.variant, o.power, 'exclusive_egg', o.oddsDenominator), ...o };
       });
-      mp.broadcastServerAnnouncement(`${req.user.username} hatched ${result.variant} ${result.pet.name} from the Exclusive Egg!`);
+      mp.broadcastServerAnnouncement(`${req.user.username} hatched ${result.variant} ${result.pet.name} (${result.pet.rarity}) from the Exclusive Egg!`);
       res.json({ result, user: sanitizeUser(db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id)) });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
