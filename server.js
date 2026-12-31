@@ -16,6 +16,12 @@ const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'db', 'rollapet.sqli
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 const db = new DatabaseSync(DB_PATH);
 db.exec(fs.readFileSync(path.join(__dirname, 'db', 'schema.sql'), 'utf8'));
+db.exec(`
+  CREATE TABLE IF NOT EXISTS admin_allowlist (username TEXT PRIMARY KEY COLLATE NOCASE, is_owner INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS live_events (id INTEGER PRIMARY KEY CHECK (id = 1), name TEXT NOT NULL DEFAULT '', luck_mult REAL NOT NULL DEFAULT 1, coins_mult REAL NOT NULL DEFAULT 1, ends_at INTEGER NOT NULL DEFAULT 0);
+  INSERT OR IGNORE INTO live_events (id, name, luck_mult, coins_mult, ends_at) VALUES (1, '', 1, 1, 0);
+  INSERT OR IGNORE INTO admin_allowlist (username, is_owner, added_at) VALUES ('VivaanTheMaster_01', 1, ${Date.now()});
+`);
 
 function runTx(fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -28,21 +34,18 @@ const verifyPassword = (pw, salt, exp) => {
   const d = crypto.scryptSync(pw, salt, 64), e = Buffer.from(exp, 'hex');
   return d.length === e.length && crypto.timingSafeEqual(d, e);
 };
-const signToken = (payload) => {
+const signToken = (payload, ttlMs = 7 * 86400_000) => {
   const h = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const b = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + 7 * 86400_000 })).toString('base64url');
+  const b = Buffer.from(JSON.stringify({ ...payload, exp: Date.now() + ttlMs })).toString('base64url');
   const s = crypto.createHmac('sha256', JWT_SECRET).update(`${h}.${b}`).digest('base64url');
   return `${h}.${b}.${s}`;
 };
 const verifyToken = (token) => {
   if (!token || typeof token !== 'string') return null;
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const [h, b, s] = parts;
-  const expSig = crypto.createHmac('sha256', JWT_SECRET).update(`${h}.${b}`).digest('base64url');
+  const parts = token.split('.'); if (parts.length !== 3) return null;
+  const [h, b, s] = parts, expSig = crypto.createHmac('sha256', JWT_SECRET).update(`${h}.${b}`).digest('base64url');
   if (s.length !== expSig.length || !crypto.timingSafeEqual(Buffer.from(s), Buffer.from(expSig))) return null;
-  try { const d = JSON.parse(Buffer.from(b, 'base64url').toString('utf8')); return d.exp && d.exp >= Date.now() ? d : null; }
-  catch { return null; }
+  try { const d = JSON.parse(Buffer.from(b, 'base64url').toString('utf8')); return d.exp && d.exp >= Date.now() ? d : null; } catch { return null; }
 };
 
 function recordRapSale(petId, variant, rubyAmount, source) {
@@ -51,22 +54,19 @@ function recordRapSale(petId, variant, rubyAmount, source) {
   const recent = db.prepare('SELECT ruby_value FROM rap_history WHERE pet_id = ? AND variant = ? ORDER BY id DESC LIMIT 10').all(petId, variant);
   const avg = Math.round(recent.reduce((s, r) => s + r.ruby_value, 0) / recent.length);
   const cnt = db.prepare('SELECT COUNT(*) AS c FROM rap_history WHERE pet_id = ? AND variant = ?').get(petId, variant).c;
-  db.prepare(`INSERT INTO rap_values (pet_id, variant, rap, sales_count, updated_at) VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(pet_id, variant) DO UPDATE SET rap = excluded.rap, sales_count = excluded.sales_count, updated_at = excluded.updated_at`).run(petId, variant, avg, cnt, now);
+  db.prepare(`INSERT INTO rap_values (pet_id, variant, rap, sales_count, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(pet_id, variant) DO UPDATE SET rap = excluded.rap, sales_count = excluded.sales_count, updated_at = excluded.updated_at`).run(petId, variant, avg, cnt, now);
 }
 function getRapMap() {
   const map = {};
   for (const r of db.prepare('SELECT pet_id, variant, rap, sales_count FROM rap_values').all()) map[`${r.pet_id}:${r.variant}`] = { rap: r.rap, salesCount: r.sales_count };
   return map;
 }
-
-(function bootstrapOwner() {
-  const u = process.env.OWNER_USERNAME, p = process.env.OWNER_PASSWORD;
-  if (!u || !p) return;
-  const ex = db.prepare('SELECT id FROM users WHERE username = ?').get(u), { hash, salt } = hashPassword(p), now = Date.now();
-  if (!ex) db.prepare("INSERT INTO users (username, password_hash, password_salt, role, coins, rubies, grind_tokens, created_at, last_login_at) VALUES (?, ?, ?, 'owner', 1000, 1000, 50, ?, ?)").run(u, hash, salt, now, now);
-  else db.prepare("UPDATE users SET password_hash = ?, password_salt = ?, role = 'owner' WHERE id = ?").run(hash, salt, ex.id);
-})();
+function getActiveEvent() {
+  const ev = db.prepare('SELECT * FROM live_events WHERE id = 1').get();
+  if (!ev || ev.ends_at <= Date.now()) return { name: '', luckMult: 1, coinsMult: 1, endsAt: 0 };
+  return { name: ev.name, luckMult: ev.luck_mult, coinsMult: ev.coins_mult, endsAt: ev.ends_at };
+}
+const isAdminListed = (username) => !!db.prepare('SELECT 1 FROM admin_allowlist WHERE username = ?').get(String(username || ''));
 
 const app = express();
 app.use(express.json({ limit: '512kb' }));
@@ -81,20 +81,23 @@ function authMiddleware(req, res, next) {
   if (!user || user.is_banned) return res.status(403).json({ error: 'Access denied' });
   req.user = user; next();
 }
-function ownerOnly(req, res, next) {
-  if (!req.user || req.user.role !== 'owner') return res.status(403).json({ error: 'Owner authorization required' });
+function adminPadOnly(req, res, next) {
+  if (!req.user || !isAdminListed(req.user.username)) return res.status(403).json({ error: 'Not on Admin list' });
+  const dec = verifyToken(req.headers['x-admin-token']);
+  if (!dec || dec.padFor !== req.user.id) return res.status(403).json({ error: 'Admin Passcode required' });
   next();
 }
 function sanitizeUser(u) {
   return {
-    id: u.id, username: u.username, role: u.role, coins: u.coins, rubies: u.rubies, grindTokens: u.grind_tokens,
-    totalRolls: u.total_rolls, luckLevel: u.luck_level, equipSlots: u.equip_slots, inventoryCapacity: u.inventory_capacity,
+    id: u.id, username: u.username, role: u.role, isAdminListed: isAdminListed(u.username),
+    coins: u.coins, rubies: u.rubies, grindTokens: u.grind_tokens, totalRolls: u.total_rolls,
+    luckLevel: u.luck_level, equipSlots: u.equip_slots, inventoryCapacity: u.inventory_capacity,
     multiRollUnlocked: !!u.multi_roll_unlocked, autoRollUnlocked: !!u.auto_roll_unlocked, bestPetId: u.best_pet_id,
     unlockedWorlds: JSON.parse(u.unlocked_worlds || '["starter_plaza","trading_plaza"]'), settings: JSON.parse(u.settings_json || '{}')
   };
 }
 
-const ctx = { db, runTx, hashPassword, verifyPassword, signToken, authMiddleware, ownerOnly, sanitizeUser, getRapMap, recordRapSale, mp, RARITIES, BASE_PET_CATALOGUE, EXCLUSIVE_EGG_PRICE, EXCLUSIVE_EGG_CATALOGUE, WORLDS, QUESTS, SAFE_CHAT_PRESETS };
+const ctx = { db, runTx, hashPassword, verifyPassword, signToken, authMiddleware, adminPadOnly, isAdminListed, sanitizeUser, getRapMap, recordRapSale, getActiveEvent, mp, RARITIES, BASE_PET_CATALOGUE, EXCLUSIVE_EGG_PRICE, EXCLUSIVE_EGG_CATALOGUE, WORLDS, QUESTS, SAFE_CHAT_PRESETS };
 mountGameRoutes(app, ctx);
 mountExtraRoutes(app, ctx);
 
