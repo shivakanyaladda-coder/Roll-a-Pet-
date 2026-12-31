@@ -352,7 +352,7 @@ app.get('/api/leaderboards', (req, res) => {
 // AUTHORITATIVE RNG ROLLING & EXCLUSIVE EGG
 // ============================================================================
 function rollFromWeightedCatalogue(catalogue, luckLevel = 1) {
-  const adjust = catalogue.map(p => {
+  const adjusted = catalogue.map(p => {
     const rank = RARITIES[p.rarity]?.rank || 1;
     const boost = rank >= 3 ? 1 + (luckLevel - 1) * 0.12 : 1;
     return { pet: p, adjWeight: Math.max(1, Math.round(p.weight * boost)) };
