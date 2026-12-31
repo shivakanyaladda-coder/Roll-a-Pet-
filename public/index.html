@@ -107,6 +107,16 @@
     </div>
   </div>
 
-  <script type="module" src="/game.js"></script>
+  <script>
+    window.addEventListener('error', (e) => {
+      const box = document.getElementById('auth-error');
+      if (box) box.textContent = 'Err: ' + e.message;
+    });
+    import('/game.js').catch((e) => {
+      document.getElementById('backend-status').textContent = 'Load Error';
+      document.getElementById('backend-status').className = 'status-pill offline';
+      document.getElementById('auth-error').textContent = e.message || String(e);
+    });
+  </script>
 </body>
 </html>
